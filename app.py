@@ -24,8 +24,24 @@ from urllib.parse import urlencode
 import requests
 import streamlit as st
 
+import importlib
+
 import fd
 import ja
+
+
+def _fresh(mod):
+    """fd.py / ja.py が更新されていたら読み込み直す
+    （Streamlit は app.py しか自動で読み直さないため）"""
+    mtime = os.path.getmtime(mod.__file__)
+    if getattr(mod, "_loaded_mtime", None) != mtime:
+        mod = importlib.reload(mod)
+        mod._loaded_mtime = mtime
+    return mod
+
+
+fd = _fresh(fd)
+ja = _fresh(ja)
 
 API_BASE = "https://v3.football.api-sports.io"
 TZ = "Asia/Tokyo"

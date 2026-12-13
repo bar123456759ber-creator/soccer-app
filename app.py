@@ -17,6 +17,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
+import fd
 import ja
 
 API_BASE = "https://v3.football.api-sports.io"
@@ -193,7 +194,7 @@ def get_player(pid, season):
 # ------------------------------------------------------- navigation ----
 
 def go(page, **kwargs):
-    keys = ("page", "team_id", "player_id", "fixture_id")
+    keys = ("page", "team_id", "player_id", "fixture_id", "fd_team_id", "af_query")
     st.session_state.setdefault("history", []).append({k: st.session_state.get(k) for k in keys})
     st.session_state["page"] = page
     for k, val in kwargs.items():
@@ -279,10 +280,214 @@ def unit_jp(s):
 
 # ------------------------------------------------------------ pages ----
 
+def fd_token():
+    try:
+        return st.secrets.get("FOOTBALL_DATA_KEY", "") or os.environ.get("FOOTBALL_DATA_KEY", "")
+    except Exception:
+        return os.environ.get("FOOTBALL_DATA_KEY", "")
+
+
+def fd_team_name(t):
+    """football-data.org のチーム名を日本語に（短い名前→正式名の順に辞書を見る）"""
+    t = t or {}
+    for n in (t.get("shortName"), t.get("name")):
+        if n and n in ja.TEAM_JA and ja.ENABLED:
+            return ja.TEAM_JA[n]
+    return ja.team(t.get("name") or t.get("shortName") or "")
+
+
 def page_home(season):
     st.title("⚽ サッカーデータ")
-    st.caption(f"{season_label(season)} シーズン")
+    tab_now, tab_detail = st.tabs(["今シーズン", f"詳細データ（{season_label(season)}）"])
+    with tab_now:
+        render_current()
+    with tab_detail:
+        try:
+            render_detail_home(season)
+        except ApiError as e:
+            st.warning(f"詳細データを読み込めませんでした：{e.args[0]}")
 
+
+def render_current():
+    token = fd_token()
+    if not token:
+        st.info("今シーズンのデータを見るには、football-data.org のキーの設定が必要です。")
+        return
+    comp_name = st.selectbox("大会", list(fd.COMPS), key="cur_comp", label_visibility="collapsed")
+    code = fd.COMPS[comp_name]
+    t_table, t_matches, t_scorers = st.tabs(["順位表", "試合結果・日程", "得点ランキング"])
+
+    with t_table:
+        try:
+            data = fd.standings(code, token)
+        except fd.FdError as e:
+            st.warning(str(e))
+            data = None
+        if data:
+            season = data.get("season") or {}
+            st.caption(f"{(season.get('startDate') or '')[:4]}/{(season.get('endDate') or '')[2:4]} シーズン　"
+                       f"第{v(season.get('currentMatchday'))}節まで　（チームをタップすると詳しく見られます）")
+            tables = [s for s in data.get("standings") or [] if s.get("type") == "TOTAL"]
+            all_rows = [r for s in tables for r in s.get("table") or []]
+            ja.prefetch(fd_team_name, [(r["team"],) for r in all_rows])
+            for s in tables:
+                if s.get("group"):
+                    st.markdown(f"**{s['group'].replace('GROUP_', 'グループ')}**")
+                for r in s.get("table") or []:
+                    tm = r["team"]
+                    label = (f"{r['position']}位　{fd_team_name(tm)}　勝点{r['points']}"
+                             f"（{r['playedGames']}試合 {r['won']}勝{r['draw']}分{r['lost']}敗"
+                             f" 得失点{r['goalDifference']:+d}）")
+                    st.button(label, key=f"st_{code}_{s.get('group')}_{tm['id']}", use_container_width=True,
+                              on_click=go, args=("fd_team",), kwargs={"fd_team_id": tm["id"]})
+
+    with t_matches:
+        try:
+            data = fd.matches(code, token)
+        except fd.FdError as e:
+            st.warning(str(e))
+            data = None
+        if data:
+            ms = data.get("matches") or []
+            labels = []
+            for m in ms:
+                lb = fd.stage_label(m)
+                if lb not in labels:
+                    labels.append(lb)
+            # いちばん新しく試合が終わった節を最初に表示
+            done = [fd.stage_label(m) for m in ms if m.get("status") == "FINISHED"]
+            idx = labels.index(done[-1]) if done and done[-1] in labels else 0
+            sel = st.selectbox("節", labels, index=idx, key=f"md_{code}")
+            chosen = sorted([m for m in ms if fd.stage_label(m) == sel], key=lambda m: m.get("utcDate") or "")
+            ja.prefetch(fd_team_name, [(m[s],) for m in chosen for s in ("homeTeam", "awayTeam")])
+            for m in chosen:
+                render_fd_match(m)
+
+    with t_scorers:
+        try:
+            data = fd.scorers(code, token)
+        except fd.FdError as e:
+            st.warning(str(e))
+            data = None
+        if data:
+            sc = data.get("scorers") or []
+            ja.prefetch(ja.player, [(None, s["player"]["name"]) for s in sc])
+            ja.prefetch(fd_team_name, [(s["team"],) for s in sc])
+            rows = [{
+                "順位": i + 1, "選手": ja.player(None, s["player"]["name"]),
+                "チーム": fd_team_name(s["team"]), "ゴール": num(s.get("goals")),
+                "アシスト": num(s.get("assists")), "PK": num(s.get("penalties")),
+                "試合": num(s.get("playedMatches")),
+            } for i, s in enumerate(sc)]
+            if rows:
+                st.dataframe(pd.DataFrame(rows).astype(str), hide_index=True, use_container_width=True)
+            else:
+                st.info("得点ランキングのデータはまだありません。")
+
+
+def render_fd_match(m):
+    d = fd.jst(m.get("utcDate"))
+    when = f"{d.month}月{d.day}日（{WEEKDAY[d.weekday()]}）{d:%H:%M}" if d else ""
+    status = fd.STATUS_JA.get(m.get("status"), m.get("status") or "")
+    home, away = fd_team_name(m["homeTeam"]), fd_team_name(m["awayTeam"])
+    with st.container(border=True):
+        st.caption(f"{when}　{status}　{fd.half(m)}")
+        st.markdown(f"**{home}　{fd.score(m)}　{away}**")
+        refs = [r.get("name") for r in m.get("referees") or [] if r.get("type") == "REFEREE"]
+        if refs:
+            st.caption(f"主審：{ja.referee(refs[0])}")
+
+
+def page_fd_team(team_id):
+    back_button()
+    token = fd_token()
+    info = fd.team(team_id, token)
+    c1, c2 = st.columns([1, 3])
+    with c1:
+        if info.get("crest"):
+            st.image(info["crest"], width=80)
+    with c2:
+        st.title(fd_team_name(info))
+        area = (info.get("area") or {}).get("name")
+        st.caption(f"{ja.country(area)}　創立 {v(info.get('founded'))}年")
+        if info.get("venue"):
+            st.caption(f"ホームスタジアム：{ja.venue(info['venue'])}")
+        coach = (info.get("coach") or {}).get("name")
+        if coach:
+            st.caption(f"監督：{ja.coach(coach)}")
+
+    query = info.get("shortName") or info.get("name") or ""
+    st.button("📊 この チームの選手の詳細データ（過去シーズン）を見る", use_container_width=True,
+              on_click=go, args=("af_search",), kwargs={"af_query": query})
+
+    now = datetime.now()
+    season = now.year if now.month >= 7 else now.year - 1
+    tab_m, tab_s = st.tabs([f"試合（{season_label(season)}）", "選手"])
+    with tab_m:
+        data = fd.team_matches(team_id, season, token)
+        ms = data.get("matches") or []
+        played = [m for m in ms if m.get("status") == "FINISHED"]
+        upcoming = [m for m in ms if m.get("status") != "FINISHED"]
+        if played:
+            w = sum(1 for m in played if (m["score"].get("winner") == "HOME_TEAM" and m["homeTeam"]["id"] == team_id)
+                    or (m["score"].get("winner") == "AWAY_TEAM" and m["awayTeam"]["id"] == team_id))
+            d = sum(1 for m in played if m["score"].get("winner") == "DRAW")
+            metric_row([("試合", len(played)), ("勝ち", w), ("引き分け", d), ("負け", len(played) - w - d)])
+        shown = upcoming[:3] + list(reversed(played))
+        ja.prefetch(fd_team_name, [(m[s],) for m in shown for s in ("homeTeam", "awayTeam")])
+        ja.prefetch(ja.league, [((m.get("competition") or {}).get("name"),) for m in shown])
+        if upcoming:
+            st.markdown("**これからの試合**")
+        for i, m in enumerate(shown):
+            if i == len(upcoming[:3]) and played:
+                st.markdown("**終わった試合**")
+            comp = ja.league((m.get("competition") or {}).get("name"))
+            st.caption(f"{comp}　{fd.stage_label(m)}")
+            render_fd_match(m)
+        if not ms:
+            st.info("今シーズンの試合データがありません。")
+
+    with tab_s:
+        squad = info.get("squad") or []
+        if not squad:
+            st.info("無料プランでは、このチームの選手一覧は見られません。"
+                    "上のボタンから過去シーズンの選手データを見られます。")
+        ja.prefetch(ja.player, [(None, p.get("name")) for p in squad])
+        groups = {}
+        for p in squad:
+            groups.setdefault(fd.pos_group(p.get("position")), []).append(p)
+        for g in ["GK", "DF", "MF", "FW", "その他"]:
+            if g not in groups:
+                continue
+            st.markdown(f"**{ {'GK': 'ゴールキーパー', 'DF': 'ディフェンダー', 'MF': 'ミッドフィルダー', 'FW': 'フォワード'}.get(g, g) }**")
+            for p in groups[g]:
+                age = ""
+                if p.get("dateOfBirth"):
+                    b = datetime.fromisoformat(p["dateOfBirth"][:10])
+                    age = f"{now.year - b.year - ((now.month, now.day) < (b.month, b.day))}歳"
+                st.write(f"{ja.player(None, p.get('name'))}　{age}　{ja.country(p.get('nationality'))}")
+
+
+def page_af_search(query, season):
+    back_button()
+    st.subheader("詳細データを見るチームを選んでください")
+    st.caption(f"{season_label(season)} シーズンの選手データが見られます。")
+    words = [w for w in (query or "").replace("FC", "").replace("CF", "").split() if len(w) >= 3]
+    teams = search_teams(" ".join(words) or query)[:10] if (query and len(query) >= 3) else []
+    if not teams and words:
+        teams = search_teams(max(words, key=len))[:10]
+    if not teams:
+        st.info("見つかりませんでした。ホームの「詳細データ」からチーム名で検索してください。")
+    ja.prefetch(ja.team, [(t["team"]["name"],) for t in teams])
+    for t in teams:
+        tm = t["team"]
+        st.button(f"{ja.team(tm['name'])}（{ja.country(tm.get('country'))}）", key=f"af_{tm['id']}",
+                  use_container_width=True, on_click=go, args=("team",), kwargs={"team_id": tm["id"]})
+
+
+def render_detail_home(season):
+    st.caption(f"{season_label(season)} シーズンの、選手ごとの細かいデータが見られます。"
+               "シーズンは左上の「>>」から変えられます。")
     st.subheader("チームを検索")
     q = st.text_input("チーム名", placeholder="例：アーセナル、レアル、バイエルン",
                       label_visibility="collapsed")
@@ -666,7 +871,11 @@ def main():
 
     try:
         page = st.session_state["page"]
-        if page == "team":
+        if page == "fd_team":
+            page_fd_team(st.session_state["fd_team_id"])
+        elif page == "af_search":
+            page_af_search(st.session_state.get("af_query"), season)
+        elif page == "team":
             page_team(st.session_state["team_id"], season)
         elif page == "player":
             page_player(st.session_state["player_id"], season)
@@ -678,6 +887,9 @@ def main():
         st.error(f"APIエラー：{e.args[0]}")
         st.caption("無料プランでは 2022〜2024 年のシーズンしか見られません。"
                    "左上の「>>」からシーズンを変えるか、1日の回数上限（100回）に達していないか確認してください。")
+        st.button("🏠 ホームに戻る", on_click=go_home)
+    except fd.FdError as e:
+        st.warning(str(e))
         st.button("🏠 ホームに戻る", on_click=go_home)
     except requests.RequestException as e:
         st.error(f"通信エラー：{e}")

@@ -240,6 +240,37 @@ def wikidata(text, kind, initial=None):
     return result
 
 
+def wikidata_en(text, kind):
+    """日本語の名前（例：サカ、三笘薫）から英語名を探す。検索に使う。見つからなければ空文字。"""
+    if not text:
+        return ""
+    key = ("wd_en", kind, text)
+    hit = _get(key)
+    if hit is not None:
+        return hit
+    try:
+        r = requests.get(WD_API, headers=UA, timeout=8, params={
+            "action": "wbsearchentities", "search": text, "language": "ja", "uselang": "en",
+            "type": "item", "limit": 10, "format": "json",
+        })
+        items = r.json().get("search", [])
+    except Exception:
+        return ""
+    words = KIND_WORDS[kind]
+    result = ""
+    for it in items:
+        disp = it.get("display") or {}
+        desc = ((disp.get("description") or {}).get("value") or it.get("description") or "").lower()
+        if not any(w in desc for w in words):
+            continue
+        label = (disp.get("label") or {}).get("value") or it.get("label") or ""
+        if label and all(ord(c) < 0x250 for c in label):  # ラテン文字の名前だけ使う
+            result = label
+        break
+    _set(key, result)
+    return result
+
+
 def prefetch(fn, args_list):
     """たくさんの名前をまとめて（並行して）調べておく"""
     if not ENABLED or not args_list:

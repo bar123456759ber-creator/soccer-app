@@ -107,6 +107,22 @@ def team_matches(team_id, season, token):
     return fd_get(f"/teams/{team_id}/matches", {"season": season}, 600, token)
 
 
+AF_LEAGUE = {"PL": 39, "PD": 140, "SA": 135, "BL1": 78, "FL1": 61, "DED": 88,
+             "PPL": 94, "CL": 2, "ELC": 40, "BSA": 71}
+
+
+def emblem(code):
+    return f"https://crests.football-data.org/{code}.png"
+
+
+def week_matches(token):
+    """前後数日の、主要大会の試合"""
+    from datetime import timedelta
+    today = datetime.utcnow().date()
+    return fd_get("/matches", {"dateFrom": str(today - timedelta(days=3)),
+                               "dateTo": str(today + timedelta(days=4))}, 600, token)
+
+
 def stage_label(m):
     stage = STAGE_JA.get(m.get("stage"), m.get("stage") or "")
     md = m.get("matchday")

@@ -835,58 +835,282 @@ def page_player(pid, team_id=None):
            + f"<br>身長 {esc((p.get('height') or '-').replace(' ', ''))}　体重 {esc((p.get('weight') or '-').replace(' ', ''))}")
     header(p.get("photo"), ja.player(p["id"], p["name"], full_name(p)), sub, 76, photo=True)
 
+    section = st.radio("表示", ["今季の成績", "シーズン比較", "移籍・タイトル", "ケガ・欠場"],
+                       horizontal=True, label_visibility="collapsed", key=f"psec_{pid}")
+    if section == "シーズン比較":
+        render_player_seasons(pid)
+        return
+    if section == "移籍・タイトル":
+        render_player_career(pid)
+        return
+    if section == "ケガ・欠場":
+        render_player_sidelined(pid)
+        return
+
     if not stats:
         empty(f"{season_label(SEASON)} シーズンは出場記録がありません。")
         return
-    apps = sum(num(s["games"].get("appearences")) for s in stats)
-    mins = sum(num(s["games"].get("minutes")) for s in stats)
-    goals = sum(num(s["goals"].get("total")) for s in stats)
-    assists = sum(num(s["goals"].get("assists")) for s in stats)
-    sec(f"{season_label(SEASON)} シーズン（全大会）")
-    tiles([("出場", f"{apps}試合"), ("出場時間", f"{mins:,}分"), ("ゴール", goals), ("アシスト", assists)])
 
+    # 大会ごとの一覧
+    sec(f"{season_label(SEASON)} シーズン　大会ごとの成績")
     body = []
     for s in stats:
         g = s["games"]
         r = g.get("rating")
         body.append(f'<tr><td class="l"><b>{esc(ja.league(s["league"]["name"]))}</b>'
                     f'<div class="sub"><span class="tn">{img(s["team"].get("logo"), 14)}{esc(ja.team(s["team"]["name"]))}</span></div></td>'
-                    f'<td>{num(g.get("appearences"))}</td><td>{num(s["goals"].get("total"))}</td>'
+                    f'<td>{num(g.get("appearences"))}</td><td>{num(g.get("minutes")):,}</td><td>{num(s["goals"].get("total"))}</td>'
                     f'<td>{num(s["goals"].get("assists"))}</td><td class="b">{f"{float(r):.2f}" if r else "-"}</td></tr>')
-    md('<table class="tb"><tr><th class="l">大会</th><th>試合</th><th>G</th><th>A</th><th>評価点</th></tr>'
+    md('<table class="tb"><tr><th class="l">大会</th><th>試合</th><th>分</th><th>G</th><th>A</th><th>評価点</th></tr>'
        + "".join(body) + "</table>")
 
-    names = [f"{ja.league(s['league']['name'])}（{ja.team(s['team']['name'])}）" for s in stats]
-    sec("大会ごとの詳しいデータ")
-    idx = st.selectbox("大会", range(len(stats)), format_func=lambda i: names[i], label_visibility="collapsed")
-    s = stats[idx]
-    g, gl, sh, ps = s["games"], s["goals"], s.get("shots") or {}, s.get("passes") or {}
+    # 詳しく見る対象（全大会の合計 or 大会ひとつ）
+    options = ["全大会の合計"] + [f"{ja.league(s['league']['name'])}（{ja.team(s['team']['name'])}）" for s in stats]
+    sec("詳しいデータ")
+    idx = st.selectbox("大会", range(len(options)), format_func=lambda i: options[i],
+                       label_visibility="collapsed", key=f"pcomp_{pid}")
+    s = combine_stats(stats) if idx == 0 else stats[idx - 1]
+    render_player_detail(pid, s, None if idx == 0 else stats[idx - 1]["league"])
+
+
+def combine_stats(stats):
+    """大会ごとの成績を合計する（評価点・パス成功率は出場時間で重みづけ平均）"""
+    out = {}
+    for s in stats:
+        for grp, vals in s.items():
+            if not isinstance(vals, dict) or grp in ("team", "league"):
+                continue
+            o = out.setdefault(grp, {})
+            for k, x in vals.items():
+                if isinstance(x, (int, float)) and not isinstance(x, bool):
+                    o[k] = (o.get(k) or 0) + x
+    mins = [num(s["games"].get("minutes")) for s in stats]
+    def wavg(getter):
+        pairs = [(float(getter(s)), m) for s, m in zip(stats, mins) if getter(s) not in (None, "")]
+        tot = sum(m for _, m in pairs)
+        return (sum(x * m for x, m in pairs) / tot) if tot else None
+    out.setdefault("games", {})["rating"] = wavg(lambda s: s["games"].get("rating"))
+    out["games"]["position"] = next((s["games"].get("position") for s in stats if s["games"].get("position")), None)
+    acc = wavg(lambda s: (s.get("passes") or {}).get("accuracy"))
+    out.setdefault("passes", {})["accuracy"] = round(acc) if acc is not None else None
+    return out
+
+
+def pct(a_, b_):
+    return f"{a_ / b_ * 100:.0f}%" if b_ else "-"
+
+
+def render_player_detail(pid, s, league):
+    g, gl, sh, ps = s.get("games") or {}, s.get("goals") or {}, s.get("shots") or {}, s.get("passes") or {}
     tk, du, dr = s.get("tackles") or {}, s.get("duels") or {}, s.get("dribbles") or {}
-    fo, ca = s.get("fouls") or {}, s.get("cards") or {}
-    m90 = max(num(g.get("minutes")), 1) / 90
-    per90 = lambda x: f"{num(x) / m90:.2f}"
-    md(f'<div class="sub">ポジション：{esc(POS_TITLE.get(g.get("position"), "-"))}　'
-       f'先発 {num(g.get("lineups"))}試合　{num(g.get("minutes")):,}分</div>')
-    sec("攻撃")
-    tiles([("ゴール", num(gl.get("total"))), ("アシスト", num(gl.get("assists"))),
-           ("シュート", num(sh.get("total"))), ("枠内シュート", num(sh.get("on"))),
-           ("90分あたりゴール", per90(gl.get("total"))),
-           ("ドリブル成功", f"{num(dr.get('success'))}/{num(dr.get('attempts'))}")])
-    sec("パス")
+    fo, ca, pn = s.get("fouls") or {}, s.get("cards") or {}, s.get("penalty") or {}
+    sb = s.get("substitutes") or {}
+    mins = num(g.get("minutes"))
+    m90 = max(mins, 1) / 90
+    p90 = lambda x: f"{num(x) / m90:.2f}"
+    G, A = num(gl.get("total")), num(gl.get("assists"))
+    shots, on = num(sh.get("total")), num(sh.get("on"))
+    rating = g.get("rating")
+
+    # リーグ内の順位（得点・アシスト）
+    if league and league.get("id"):
+        ranks = []
+        for ep, label in (("players/topscorers", "得点"), ("players/topassists", "アシスト")):
+            try:
+                top = api_get(ep, {"league": league["id"], "season": SEASON}, ttl=past_ttl(SEASON, 6 * 3600))
+                r = next((i for i, t in enumerate(top, 1) if t["player"]["id"] == pid), None)
+                if r:
+                    ranks.append(f"{label}ランキング {r}位")
+            except ApiError:
+                pass
+        if ranks:
+            md(f'<div class="card"><div class="gi">🏅 {esc(ja.league(league.get("name")))}：{esc("　".join(ranks))}</div></div>')
+
+    sec("出場")
+    tiles([("出場", f"{num(g.get('appearences'))}試合"), ("先発", f"{num(g.get('lineups'))}試合"),
+           ("途中出場", num(sb.get("in"))), ("途中交代", num(sb.get("out"))), ("ベンチ", num(sb.get("bench"))),
+           ("出場時間", f"{mins:,}分"),
+           ("1試合平均", f"{mins / max(num(g.get('appearences')), 1):.0f}分"),
+           ("評価点", f"{float(rating):.2f}" if rating else "-")])
+    sec("ゴール・アシスト")
+    tiles([("ゴール", G), ("アシスト", A), ("ゴール+アシスト", G + A),
+           ("90分あたりゴール", p90(G)), ("90分あたりアシスト", p90(A)), ("90分あたりG+A", p90(G + A)),
+           ("何分に1ゴール", f"{mins // G:,}分" if G else "-"),
+           ("PK成功", f"{num(pn.get('scored'))}/{num(pn.get('scored')) + num(pn.get('missed'))}"),
+           ("PK獲得", num(pn.get("won")))])
+    sec("シュート")
+    tiles([("シュート", shots), ("枠内シュート", on), ("枠内率", pct(on, shots)),
+           ("決定率", pct(G, shots)), ("90分あたりシュート", p90(shots))])
+    sec("パス・ドリブル")
     acc = ps.get("accuracy")
-    tiles([("パス", f"{num(ps.get('total')):,}"), ("成功率", f"{acc}%" if acc not in (None, "") else "-"),
-           ("キーパス", num(ps.get("key"))), ("90分あたりキーパス", per90(ps.get("key")))])
-    sec("守備")
-    dt = num(du.get("total"))
+    tiles([("パス", f"{num(ps.get('total')):,}"), ("90分あたりパス", f"{num(ps.get('total')) / m90:.1f}"),
+           ("パス成功率", f"{acc}%" if acc not in (None, "") else "-"),
+           ("キーパス", num(ps.get("key"))), ("90分あたりキーパス", p90(ps.get("key"))),
+           ("ドリブル成功", f"{num(dr.get('success'))}/{num(dr.get('attempts'))}"),
+           ("ドリブル成功率", pct(num(dr.get("success")), num(dr.get("attempts"))))])
+    sec("守備・デュエル")
     tiles([("タックル", num(tk.get("total"))), ("インターセプト", num(tk.get("interceptions"))),
            ("ブロック", num(tk.get("blocks"))),
-           ("デュエル勝率", f"{num(du.get('won')) / dt * 100:.0f}%" if dt else "-")])
+           ("90分あたりタックル+インターセプト", f"{(num(tk.get('total')) + num(tk.get('interceptions'))) / m90:.2f}"),
+           ("デュエル勝利", f"{num(du.get('won'))}/{num(du.get('total'))}"),
+           ("デュエル勝率", pct(num(du.get("won")), num(du.get("total")))),
+           ("ドリブルで抜かれた", num(dr.get("past"))), ("PK献上", num(pn.get("commited")))])
     if g.get("position") == "Goalkeeper":
+        saves, conc = num(gl.get("saves")), num(gl.get("conceded"))
         sec("ゴールキーパー")
-        tiles([("セーブ", num(gl.get("saves"))), ("失点", num(gl.get("conceded")))])
-    sec("その他")
+        tiles([("セーブ", saves), ("失点", conc), ("セーブ率", pct(saves, saves + conc)),
+               ("90分あたり失点", p90(conc)), ("PKセーブ", num(pn.get("saved")))])
+    sec("ファウル・カード")
     tiles([("ファウルを受けた", num(fo.get("drawn"))), ("ファウル", num(fo.get("committed"))),
-           ("イエロー", num(ca.get("yellow"))), ("レッド", num(ca.get("red")) + num(ca.get("yellowred")))])
+           ("イエロー", num(ca.get("yellow"))), ("イエロー2枚で退場", num(ca.get("yellowred"))),
+           ("レッド", num(ca.get("red")))])
+
+
+def render_player_seasons(pid):
+    now = datetime.now()
+    this_season = now.year if now.month >= 7 else now.year - 1
+    seasons = [y for y in range(this_season, this_season - 10, -1) if 2022 <= y <= FREE_PLAN_LATEST]
+    rows = []
+    for y in sorted(seasons):
+        try:
+            d = af_player(pid, y)
+        except ApiError:
+            continue
+        st_ = [s for s in (d or {}).get("statistics") or [] if num((s.get("games") or {}).get("minutes")) > 0]
+        if not st_:
+            continue
+        c = combine_stats(st_)
+        teams = []
+        for s in st_:
+            n = ja.team(s["team"]["name"])
+            if n not in teams:
+                teams.append(n)
+        rows.append((y, c, "・".join(teams)))
+    if not rows:
+        empty("比べられるシーズンのデータがありません。")
+        return
+    sec("シーズンごとの成績（全大会）")
+    body = []
+    for y, c, teams in rows:
+        g, gl = c["games"], c["goals"]
+        mins = num(g.get("minutes"))
+        ga90 = (num(gl.get("total")) + num(gl.get("assists"))) / max(mins, 1) * 90
+        r = g.get("rating")
+        body.append(f'<tr><td class="l"><b>{season_label(y)}</b><div class="sub">{esc(teams)}</div></td>'
+                    f'<td>{num(g.get("appearences"))}</td><td>{num(gl.get("total"))}</td><td>{num(gl.get("assists"))}</td>'
+                    f'<td>{ga90:.2f}</td><td class="b">{f"{r:.2f}" if r else "-"}</td></tr>')
+    md('<table class="tb"><tr><th class="l">シーズン</th><th>試合</th><th>G</th><th>A</th><th>90分G+A</th><th>評価点</th></tr>'
+       + "".join(body) + "</table>")
+    sec("ゴールとアシストの推移")
+    mx = max(num(c["goals"].get("total")) + num(c["goals"].get("assists")) for _, c, _ in rows) or 1
+    bars = []
+    for y, c, _ in rows:
+        G, A = num(c["goals"].get("total")), num(c["goals"].get("assists"))
+        bars.append(f'<div class="bar"><div class="lb"><b>{season_label(y)}</b><span>{G}ゴール・{A}アシスト</span><b></b></div>'
+                    f'<div class="bt"><div class="bh" style="width:{G / mx * 100:.0f}%"></div>'
+                    f'<div class="ba" style="width:{A / mx * 100:.0f}%"></div></div></div>')
+    md("".join(bars) + '<div class="sub"><span style="color:#e0443e">●</span> ゴール　<span style="color:#3b82f6">●</span> アシスト</div>')
+    md('<div class="sub" style="margin-top:6px">無料プランで見られる 2022/23〜2024/25 シーズンを比べています。</div>')
+
+
+TRANSFER_JA = {"Loan": "レンタル移籍", "Free": "フリー移籍", "N/A": "", "Back from Loan": "レンタル復帰",
+               "Free Transfer": "フリー移籍", "Transfer": "移籍"}
+
+
+def render_player_career(pid):
+    try:
+        tr = api_get("transfers", {"player": pid}, ttl=7 * 24 * 3600)
+    except ApiError as e:
+        tr = []
+        empty(f"移籍履歴を読み込めませんでした：{e.args[0]}")
+    transfers = (tr[0].get("transfers") if tr else None) or []
+    sec("移籍履歴")
+    if transfers:
+        names = [(t["teams"][k]["name"],) for t in transfers for k in ("in", "out") if t["teams"][k].get("name")]
+        ja.prefetch(ja.team, names)
+        rows = []
+        for t in sorted(transfers, key=lambda t: t.get("date") or "", reverse=True):
+            tin, tout = t["teams"]["in"], t["teams"]["out"]
+            typ = t.get("type") or ""
+            typ = TRANSFER_JA.get(typ, typ.replace("€", "€ ").replace("  ", " "))
+            d = (t.get("date") or "")[:10].replace("-", "/")
+            rows.append(f'<div class="card"><div class="sub">{esc(d)}　{esc(typ)}</div>'
+                        f'<div class="mc"><div class="mc-t r">{esc(ja.team(tout.get("name")))}{img(tout.get("logo"))}</div>'
+                        f'<div class="mc-s">→</div><div class="mc-t">{img(tin.get("logo"))}{esc(ja.team(tin.get("name")))}</div></div></div>')
+        md("".join(rows))
+    else:
+        empty("移籍履歴のデータはありません。")
+
+    try:
+        trophies = api_get("trophies", {"player": pid}, ttl=7 * 24 * 3600)
+    except ApiError as e:
+        trophies = []
+        empty(f"タイトルを読み込めませんでした：{e.args[0]}")
+    sec("獲得タイトル")
+    wins = [t for t in trophies if (t.get("place") or "").lower() == "winner"]
+    if wins:
+        ja.prefetch(ja.league, [(t.get("league"),) for t in wins])
+        groups = {}
+        for t in wins:
+            groups.setdefault(ja.league(t.get("league")), []).append(t.get("season") or "")
+        rows = [f'<div class="pl"><div class="nm">🏆 {esc(name)}</div><div class="st">{len(ss)}回</div></div>'
+                f'<div class="sub" style="margin:-2px 0 6px 1.6rem">{esc("、".join(sorted(ss, reverse=True)))}</div>'
+                for name, ss in sorted(groups.items(), key=lambda kv: -len(kv[1]))]
+        md("".join(rows))
+        others = len([t for t in trophies if (t.get("place") or "").lower() != "winner"])
+        if others:
+            md(f'<div class="sub">ほかに準優勝などが {others} 回あります。</div>')
+    else:
+        empty("タイトルのデータはありません。")
+
+
+INJURY_WORDS = [
+    ("Hamstring", "ハムストリング"), ("Knee", "膝"), ("Ankle", "足首"), ("Muscle", "筋肉"), ("Groin", "鼠径部"),
+    ("Calf", "ふくらはぎ"), ("Thigh", "太もも"), ("Back", "背中"), ("Foot", "足"), ("Toe", "つま先"),
+    ("Shoulder", "肩"), ("Hip", "股関節"), ("Achilles", "アキレス腱"), ("Ligament", "靭帯"), ("Cruciate", "十字靭帯"),
+    ("Meniscus", "半月板"), ("Concussion", "脳震盪"), ("Head", "頭部"), ("Hand", "手"), ("Wrist", "手首"),
+    ("Rib", "肋骨"), ("Fracture", "骨折"), ("Broken", "骨折"), ("Surgery", "手術"), ("Strain", "肉離れ"),
+    ("Tear", "断裂"), ("Torn", "断裂"), ("Sprain", "捻挫"), ("Bruise", "打撲"), ("Knock", "打撲"),
+    ("Inflammation", "炎症"), ("Illness", "体調不良"), ("Virus", "ウイルス感染"), ("Covid-19", "新型コロナ"),
+    ("Coronavirus", "新型コロナ"), ("Suspended", "出場停止"), ("Red Card", "退場による出場停止"),
+    ("Yellow Cards", "警告累積"), ("Rest", "休養"), ("Personal Reasons", "個人的な理由"), ("Injury", "負傷"),
+    ("Lack of fitness", "コンディション不良"), ("Fitness", "コンディション"), ("Unknown", "不明"),
+]
+
+
+def injury_ja(text):
+    if not ja.ENABLED or not text:
+        return text or ""
+    out = text
+    for en, jp in INJURY_WORDS:
+        out = out.replace(en, jp)
+    return out.replace(" ", "")
+
+
+def render_player_sidelined(pid):
+    try:
+        res = api_get("sidelined", {"player": pid}, ttl=24 * 3600)
+    except ApiError as e:
+        empty(f"データを読み込めませんでした：{e.args[0]}")
+        return
+    if not res:
+        empty("ケガや出場停止の記録はありません。")
+        return
+    sec("ケガ・出場停止の履歴")
+    rows = []
+    for x in sorted(res, key=lambda x: x.get("start") or "", reverse=True):
+        start, end = (x.get("start") or ""), (x.get("end") or "")
+        days = ""
+        try:
+            dd = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).days
+            days = f"{dd}日間"
+        except ValueError:
+            pass
+        rows.append(f'<div class="pl"><div class="nm">{esc(injury_ja(x.get("type")))}'
+                    f'<div class="sub">{esc(start.replace("-", "/"))} 〜 {esc(end.replace("-", "/") or "")}</div></div>'
+                    f'<div class="st">{esc(days)}</div></div>')
+    md("".join(rows))
+    md(f'<div class="sub" style="margin-top:6px">合計 {len(res)} 回</div>')
 
 
 def page_match(fid):

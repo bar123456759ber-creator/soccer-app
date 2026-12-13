@@ -271,6 +271,43 @@ def wikidata_en(text, kind):
     return result
 
 
+WD_CLASS = {
+    "player": "haswbstatement:P106=Q937857",   # 職業：サッカー選手
+    "team": "haswbstatement:P31=Q476028",      # サッカークラブ
+}
+
+
+def wikidata_search_en(text, kind, limit=3):
+    """日本語の一部（例：サカ、三笘）からでも探せる全文検索。英語名の候補を返す。"""
+    if not text:
+        return []
+    key = ("wd_s", kind, text, limit)
+    hit = _get(key)
+    if hit is not None:
+        return hit
+    try:
+        r = requests.get(WD_API, headers=UA, timeout=8, params={
+            "action": "query", "list": "search", "srsearch": f"{text} {WD_CLASS[kind]}",
+            "srnamespace": 0, "srlimit": limit, "format": "json",
+        })
+        ids = [x["title"] for x in r.json().get("query", {}).get("search", [])]
+        names = []
+        if ids:
+            r2 = requests.get(WD_API, headers=UA, timeout=8, params={
+                "action": "wbgetentities", "ids": "|".join(ids), "props": "labels",
+                "languages": "en", "format": "json",
+            })
+            ents = r2.json().get("entities", {})
+            for i in ids:
+                lab = ((ents.get(i) or {}).get("labels") or {}).get("en")
+                if lab and lab.get("value"):
+                    names.append(lab["value"])
+    except Exception:
+        return []
+    _set(key, names)
+    return names
+
+
 def prefetch(fn, args_list):
     """たくさんの名前をまとめて（並行して）調べておく"""
     if not ENABLED or not args_list:

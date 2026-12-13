@@ -483,19 +483,30 @@ def page_search(q):
 
     key = q.replace("・", "").replace(" ", "").replace("　", "").lower()
     if q.isascii():
-        team_q, player_q = q, q
+        team_qs, player_qs = [q], [q]
     else:
-        team_q = JP_SEARCH.get(key) or ja.wikidata_en(q, "team")
-        player_q = ja.wikidata_en(q, "player")
+        team_qs = [JP_SEARCH[key]] if key in JP_SEARCH else (
+            ja.wikidata_search_en(q, "team", 2) or [x for x in [ja.wikidata_en(q, "team")] if x])
+        player_qs = ja.wikidata_search_en(q, "player", 3) or [x for x in [ja.wikidata_en(q, "player")] if x]
 
     # チーム
     sec("チーム")
-    teams = []
-    if team_q and len(team_q) >= 3:
+    teams, seen = [], set()
+    for tq in team_qs:
+        words = [w for w in strip_accents(tq).replace(".", " ").split()
+                 if w.upper() not in ("FC", "CF", "AC", "SC", "AFC", "SSC", "AS", "CD", "SL", "SK")]
+        cleaned = "".join(c for c in " ".join(words) if c.isalnum() or c == " ").strip()
+        if len(cleaned) < 3:
+            continue
         try:
-            teams = af_search_teams(strip_accents(team_q))[:12]
+            for t in af_search_teams(cleaned):
+                if t["team"]["id"] not in seen:
+                    seen.add(t["team"]["id"])
+                    teams.append(t)
         except ApiError as e:
             empty(f"チームを検索できませんでした：{e.args[0]}")
+            break
+    teams = teams[:12]
     if teams:
         ja.prefetch(ja.team, [(t["team"]["name"],) for t in teams])
         md("".join(a(url(p="team", id=t["team"]["id"]),
@@ -507,20 +518,26 @@ def page_search(q):
 
     # 選手
     sec("選手")
-    players = []
-    if player_q:
-        last = strip_accents(player_q.split()[-1])
-        if len(last) >= 3:
-            try:
-                res = af_search_players(last)
-            except ApiError as e:
-                res = []
-                empty(f"選手を検索できませんでした：{e.args[0]}")
-            words = [strip_accents(w).lower() for w in player_q.split()]
-            def score(p):
-                n = strip_accents(f"{p.get('name')} {full_name(p)}").lower()
-                return sum(w in n for w in words)
-            players = sorted([r["player"] for r in res], key=lambda p: -score(p))[:15]
+    players, seen = [], set()
+    words = [strip_accents(w).lower() for pq in player_qs for w in pq.split()]
+    for pq in player_qs:
+        last = "".join(c for c in strip_accents(pq.split()[-1]) if c.isalnum())
+        if len(last) < 3:
+            continue
+        try:
+            res = af_search_players(last)
+        except ApiError as e:
+            empty(f"選手を検索できませんでした：{e.args[0]}")
+            break
+        for r in res:
+            if r["player"]["id"] not in seen:
+                seen.add(r["player"]["id"])
+                players.append(r["player"])
+
+    def score(p):
+        n = strip_accents(f"{p.get('name')} {full_name(p)}").lower()
+        return sum(w in n for w in words)
+    players = sorted(players, key=lambda p: -score(p))[:15]
     if players:
         ja.prefetch(ja.player, [(p["id"], p["name"], full_name(p)) for p in players])
         rows = []

@@ -28,6 +28,7 @@ import importlib
 
 import fd
 import ja
+import phys
 
 
 def _fresh(mod):
@@ -42,6 +43,7 @@ def _fresh(mod):
 
 fd = _fresh(fd)
 ja = _fresh(ja)
+phys = _fresh(phys)
 
 API_BASE = "https://v3.football.api-sports.io"
 TZ = "Asia/Tokyo"
@@ -429,6 +431,7 @@ def page_home():
         cards.append(a(url(p="comp", c=code),
                        f'<div class="card"><div class="gi">{img(fd.emblem(code), 26)}{esc(name)}</div></div>'))
     md('<div class="grid2">' + "".join(cards) + "</div>")
+    md(a(url(p="phys"), '<div class="card"><div class="gi">🏃 フィジカルデータ（走行距離・スプリント・最高速度・ヒートマップ）›</div></div>'))
 
     token = fd_token()
     if not token:
@@ -1218,6 +1221,179 @@ def page_match(fid):
                 md(f'<div class="sub" style="margin-top:4px">監督 {esc(ja.coach(c))}</div>')
 
 
+
+# ------------------------------------------------------------ フィジカル ----
+
+def pname_sc(name):
+    return ja.player(None, name) if name else ""
+
+
+def ptile(label, value, pctl=None):
+    extra = ""
+    if pctl is not None:
+        color = "#2e9e5b" if pctl >= 70 else ("#d64545" if pctl < 30 else "#8a8a8a")
+        extra = f'<div class="l" style="color:{color};opacity:1">同ポジションで上位{100 - pctl}%</div>'
+    return (f'<div class="tile"><div class="v">{esc(value)}</div><div class="l">{esc(label)}</div>{extra}</div>')
+
+
+def page_phys():
+    nav()
+    st.markdown("### 🏃 フィジカルデータ")
+    md('<div class="sub">A-League（オーストラリア1部）2024/25 シーズン。数字はフル出場した試合の平均です。<br>'
+       'ヨーロッパの主要リーグの走行データは有料サービスのみのため、無料で全選手分が公開されているこのリーグを使っています。'
+       '（出典：SkillCorner Open Data）</div>')
+    ps = phys.players()
+    teams = sorted({p["team"] for p in ps}, key=lambda t: phys.team_ja(t, ja.ENABLED))
+    c1, c2 = st.columns(2)
+    metric_keys = [k for k, *_ in phys.METRICS]
+    mk = c1.selectbox("ランキング", metric_keys, format_func=lambda k: phys.METRIC[k][0], key="ph_metric")
+    pos = c2.selectbox("ポジション", ["すべて"] + list(phys.POS_GROUP_JA),
+                       format_func=lambda x: phys.POS_GROUP_JA.get(x, x), key="ph_pos")
+    team = st.selectbox("チーム", ["すべて"] + teams, format_func=lambda t: phys.team_ja(t, ja.ENABLED) if t != "すべて" else t,
+                        key="ph_team")
+    pool = [p for p in ps if p.get(mk) is not None and (p.get("count_match") or 0) >= 3
+            and (pos == "すべて" or p["pos"] == pos) and (team == "すべて" or p["team"] == team)]
+    pool.sort(key=lambda p: p[mk], reverse=mk not in phys.LOWER_IS_BETTER)
+    pool = pool[:30]
+    md(f'<div class="sub" style="margin:4px 0">{esc(phys.METRIC[mk][3])}（3試合以上フル出場した選手）</div>')
+    ja.prefetch(ja.player, [(None, p["name"]) for p in pool])
+    body = []
+    for i, p in enumerate(pool, 1):
+        body.append(f'<tr><td>{i}</td><td class="l">{a(url(p="physp", id=p["id"]), f"<b>{esc(pname_sc(p["name"]))}</b>", "il")}'
+                    f'<div class="sub">{esc(phys.team_ja(p["team"], ja.ENABLED))}・{esc(phys.POS_GROUP_JA.get(p["pos"], p["pos"]))}</div></td>'
+                    f'<td class="b">{esc(phys.fmt(mk, p[mk]))}</td></tr>')
+    md('<table class="tb"><tr><th></th><th class="l">選手</th><th>記録</th></tr>' + "".join(body) + "</table>")
+    if not pool:
+        empty("条件に合う選手がいません。")
+
+    sec("試合ごとの走行データ（20試合）")
+    md('<div class="sub">位置データが公開されている試合です。タップすると、両チームの選手の走行距離・最高速度などが見られます。</div>')
+    cards = []
+    for m in reversed(phys.matches()):
+        d = fd.jst(m["date"])
+        cards.append(match_card(phys.team_ja(m["home"]["name"], ja.ENABLED), None,
+                                phys.team_ja(m["away"]["name"], ja.ENABLED), None,
+                                f"{m['score'][0]} - {m['score'][1]}", esc(fmt_dt(d, True)),
+                                href=url(p="physm", id=m["id"])))
+    md("".join(cards))
+
+
+def page_physp(pid):
+    nav(url(p="phys"), "フィジカル")
+    p = phys.player(pid)
+    pm = phys.player_matches(pid)
+    if not p and not pm:
+        empty("選手のデータが見つかりません。")
+        return
+    name = p["name"] if p else pm[0][1]["name"]
+    team = p["team"] if p else ""
+    sub = esc(name)
+    if p:
+        ag = phys.age(p.get("birth"))
+        sub += (f"<br>{esc(phys.team_ja(team, ja.ENABLED))}　{esc(phys.POS_GROUP_JA.get(p['pos'], p['pos']))}"
+                + (f"　{ag}歳" if ag else "") + f"<br>A-League 2024/25　フル出場 {num(p.get('count_match'))}試合")
+    header(None, pname_sc(name), sub, 1)
+
+    if p and (p.get("count_match") or 0) > 0:
+        sec("シーズン平均（フル出場した試合）")
+        keys = ["total_distance_full_all", "total_metersperminute_full_all", "sprint_count_full_all",
+                "sprint_distance_full_all", "hi_distance_full_all", "hsr_count_full_all",
+                "psv99", "psv99_top5", "highaccel_count_full_all", "highdecel_count_full_all",
+                "explacceltosprint_count_full_all", "timetosprint_top3"]
+        md('<div class="tiles">' + "".join(ptile(phys.METRIC[k][0], phys.fmt(k, p.get(k)), phys.percentile(p, k))
+                                           for k in keys) + "</div>")
+        md('<div class="sub">「上位○%」は、同じポジションの選手（3試合以上フル出場）の中での位置です。</div>')
+
+        sec(f"同じポジション（{phys.POS_GROUP_JA.get(p['pos'], p['pos'])}）の平均と比べると")
+        bars = []
+        for k in ["total_distance_full_all", "hi_distance_full_all", "sprint_count_full_all", "psv99"]:
+            avg = phys.pos_average(p["pos"], k)
+            if avg is None or p.get(k) is None:
+                continue
+            bars.append(bar(phys.METRIC[k][0], phys.fmt(k, p[k]), phys.fmt(k, avg)))
+        md("".join(bars) + '<div class="sub"><span style="color:#e0443e">●</span> この選手　'
+           '<span style="color:#3b82f6">●</span> ポジション平均</div>')
+
+        sec("ボールを持っている時・持っていない時")
+        tip, otip = p.get("total_distance_full_tip"), p.get("total_distance_full_otip")
+        tiles([("攻撃時の走行距離", phys.fmt("total_distance_full_all", tip)),
+               ("守備時の走行距離", phys.fmt("total_distance_full_all", otip)),
+               ("攻撃時 1分あたり", phys.fmt("total_metersperminute_full_all", p.get("total_metersperminute_full_tip"))),
+               ("守備時 1分あたり", phys.fmt("total_metersperminute_full_all", p.get("total_metersperminute_full_otip"))),
+               ("攻撃時のスプリント", phys.fmt("sprint_count_full_all", p.get("sprint_count_full_tip"))),
+               ("守備時のスプリント", phys.fmt("sprint_count_full_all", p.get("sprint_count_full_otip")))])
+
+    sec("試合ごとのデータ（位置データから計算）")
+    if not pm:
+        empty("この選手が出場した試合の位置データは公開されていません。")
+        return
+    total = [0] * len(pm[0][1]["heat"])
+    for _, x in pm:
+        total = [t + h for t, h in zip(total, x["heat"])]
+    mx = max(total) or 1
+    md('<div class="sub">出場した試合をまとめたヒートマップ（よくいた場所ほど赤い）</div>'
+       + phys.heatmap_svg([round(t / mx * 99) for t in total]))
+    tiles([("試合", len(pm)), ("平均走行距離", f"{sum(x['distance'] for _, x in pm) / len(pm):,.0f} m"),
+           ("最高速度", f"{max(x['top_speed'] for _, x in pm):.1f} km/h"),
+           ("スプリント合計", f"{sum(x['sprints'] for _, x in pm)}回")])
+    rows = []
+    for m, x in sorted(pm, key=lambda t: t[0]["date"], reverse=True):
+        home = str(x["team_id"]) == str(m["home"]["id"])
+        opp = m["away"] if home else m["home"]
+        d = fd.jst(m["date"])
+        res = f"{m['score'][0]}-{m['score'][1]}"
+        summary = (f'<b>{esc(f"{d.month}/{d.day}" if d else "")} vs {esc(phys.team_ja(opp["name"], ja.ENABLED))}</b>'
+                   f'（{"ホーム" if home else "アウェイ"} {esc(res)}）<br>'
+                   f'<span class="sub">{esc(phys.ROLE_JA.get(x.get("pos"), x.get("pos") or ""))}　{x["minutes"]:.0f}分　'
+                   f'走行 {x["distance"]:,}m　最高 {x["top_speed"]}km/h　スプリント {x["sprints"]}回</span>')
+        rows.append(f'<details class="card"><summary>{summary}</summary>'
+                    f'<div class="tiles">{ptile("走行距離", f"{x['distance']:,} m")}'
+                    f'{ptile("最高速度", f"{x["top_speed"]} km/h")}{ptile("スプリント", f"{x["sprints"]}回")}'
+                    f'{ptile("スプリント距離", f"{x["sprint_m"]:,} m")}{ptile("高速走行距離", f"{x["hsr_m"]:,} m")}'
+                    f'{ptile("出場時間", f"{x["minutes"]:.0f}分")}</div>'
+                    f'{phys.heatmap_svg(x["heat"])}'
+                    f'<div style="margin-top:6px">{a(url(p="physm", id=m["id"]), "この試合の全選手を見る ›", "il")}</div></details>')
+    md("".join(rows))
+    md('<div class="sub" style="margin-top:6px">試合ごとの数字は、公開されている位置データ（1秒に10回の記録）から計算したものです。'
+       'スプリントは時速25.2km以上、高速走行は時速19.8〜25.2kmで数えています。</div>')
+
+
+def page_physm(mid):
+    nav(url(p="phys"), "フィジカル")
+    m = phys.match(mid)
+    if not m:
+        empty("試合が見つかりません。")
+        return
+    d = fd.jst(m["date"])
+    md(match_card(phys.team_ja(m["home"]["name"], ja.ENABLED), None, phys.team_ja(m["away"]["name"], ja.ENABLED), None,
+                  f"{m['score'][0]} - {m['score'][1]}",
+                  esc(f"A-League 2024/25　{fmt_dt(d, True)}"),
+                  esc(f"🏟 {m.get('stadium') or ''}")))
+    ja.prefetch(ja.player, [(None, x["name"]) for x in m["players"].values()])
+    key = st.radio("並び替え", ["走行距離", "最高速度", "スプリント"], horizontal=True, label_visibility="collapsed",
+                   key=f"pm_{mid}")
+    field = {"走行距離": "distance", "最高速度": "top_speed", "スプリント": "sprints"}[key]
+    for side in ("home", "away"):
+        t = m[side]
+        ps = [(pid, x) for pid, x in m["players"].items() if str(x["team_id"]) == str(t["id"])]
+        ps.sort(key=lambda px: -px[1][field])
+        outfield = [x for _, x in ps if x.get("pos") != "GK"]
+        sec(phys.team_ja(t["name"], ja.ENABLED))
+        tiles([("チーム合計走行距離", f"{sum(x['distance'] for _, x in ps) / 1000:.1f} km"),
+               ("スプリント合計", f"{sum(x['sprints'] for _, x in ps)}回"),
+               ("最高速度", f"{max((x['top_speed'] for x in outfield), default=0):.1f} km/h")])
+        body = []
+        for pid, x in ps:
+            body.append(f'<tr><td class="l">{a(url(p="physp", id=pid), f"<b>{esc(pname_sc(x["name"]))}</b>", "il")}'
+                        f'<div class="sub">{esc(phys.ROLE_JA.get(x.get("pos"), x.get("pos") or ""))}　{x["minutes"]:.0f}分</div></td>'
+                        f'<td{" class=b" if field == "distance" else ""}>{x["distance"]:,}</td>'
+                        f'<td{" class=b" if field == "top_speed" else ""}>{x["top_speed"]}</td>'
+                        f'<td{" class=b" if field == "sprints" else ""}>{x["sprints"]}</td></tr>')
+        md('<table class="tb"><tr><th class="l">選手</th><th>走行(m)</th><th>最高(km/h)</th><th>スプリント</th></tr>'
+           + "".join(body) + "</table>")
+    md('<div class="sub" style="margin-top:6px">選手をタップすると、この試合のヒートマップも見られます。</div>')
+
+
 # ------------------------------------------------------------------- main ----
 
 def get_api_key():
@@ -1270,6 +1446,12 @@ def main():
     try:
         if page == "search":
             page_search(qp.get("q", ""))
+        elif page == "phys":
+            page_phys()
+        elif page == "physp":
+            page_physp(int(qp.get("id")))
+        elif page == "physm":
+            page_physm(int(qp.get("id")))
         elif page == "comp":
             page_comp(qp.get("c", "PL"))
         elif page == "fdteam":
